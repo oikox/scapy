@@ -1,0 +1,210 @@
+load("@aspect_rules_py//py:defs.bzl", "py_library")
+load("@bazel_skylib//rules:write_file.bzl", "write_file")
+load("@rules_python//python:packaging.bzl", "py_wheel")
+load("@tar.bzl", "tar")
+
+package(default_visibility = ["//visibility:public"])
+
+VERSION = "2.6.1.dev0"
+
+# =============================================================================
+# scapy — SONiC-patched Python wheel.
+#
+# rules/scapy.mk pins SCAPY = scapy-2.6.1.dev0-py3-none-any.whl and runs the
+# SONIC_PYTHON_WHEELS recipe (slave.mk L1163+): apply src/scapy.patch/series
+# via quilt, then `python3 -m build -n` with `SCAPY_VERSION=2.6.1.dev0` env.
+# The wheel is consumed by docker-orchagent (rules/docker-orchagent.mk:
+# $(DOCKER_ORCHAGENT)_PYTHON_WHEELS += $(SCAPY)).
+#
+# Bazel: apply the 2 SONiC patches inline (both touch a single .py each),
+# then feed everything to py_wheel. The .whl name is unchanged.
+# =============================================================================
+
+# ---------------------------------------------------------------------------
+# Patch application — two SONiC-side patches from src/scapy.patch/series
+# (cross-module label `@@//src/scapy.patch:...`).
+#
+# Both patches touch exactly one file each:
+#   - scapy/__init__.py       (0001, drop .git directory guard)
+#   - scapy/sendrecv.py       (0004, wrap L2 socket-open in try/except)
+#
+# The `patch -p1` command emits into a top-level directory `.` (since
+# the diff header is `a/scapy/__init__.py -> b/scapy/__init__.py`), so
+# we mkdir the intermediate `scapy/` dir and patch into it, keeping the
+# output layout consistent with the un-patched glob (see py_library below).
+# ---------------------------------------------------------------------------
+
+genrule(
+    name = "scapy_init_patched",
+    srcs = [
+        "scapy/__init__.py",
+        "@@//src/scapy.patch:0001-Fix-version-string-generation-when-scapy-is-a-submod.patch",
+    ],
+    outs = ["_patched/scapy/__init__.py"],
+    cmd = "cp $(location scapy/__init__.py) $@ && " +
+          "patch -p1 --posix $@ $(location @@//src/scapy.patch:0001-Fix-version-string-generation-when-scapy-is-a-submod.patch)",
+)
+
+genrule(
+    name = "scapy_sendrecv_patched",
+    srcs = [
+        "scapy/sendrecv.py",
+        "@@//src/scapy.patch:0004-Fix-fd-leak-in-worker-thread.patch",
+    ],
+    outs = ["_patched/scapy/sendrecv.py"],
+    cmd = "cp $(location scapy/sendrecv.py) $@ && " +
+          "patch -p1 --posix $@ $(location @@//src/scapy.patch:0004-Fix-fd-leak-in-worker-thread.patch)",
+)
+
+# Generate the scapy/VERSION file that setup.py's BuildPy._build_version
+# hook would normally write at build time. py_wheel does not run setuptools
+# cmdclass hooks, so we materialize the same content here.
+write_file(
+    name = "scapy_version_file",
+    out = "_patched/scapy/VERSION",
+    content = [VERSION],
+    newline = "unix",
+)
+
+# ---------------------------------------------------------------------------
+# Sources
+# ---------------------------------------------------------------------------
+
+# Non-patched sources = every .py under scapy/ except the 2 patched files.
+_SCAPY_UNPATCHED = glob(
+    include = [
+        "scapy/**/*.py",
+        "scapy/py.typed",
+    ],
+    exclude = [
+        "scapy/__init__.py",
+        "scapy/sendrecv.py",
+    ],
+    allow_empty = False,
+)
+
+py_library(
+    name = "sources",
+    srcs = _SCAPY_UNPATCHED + [
+        ":scapy_init_patched",
+        ":scapy_sendrecv_patched",
+        ":scapy_version_file",
+    ],
+    data = [
+        "scapy/py.typed",
+    ],
+    # `imports = ["."]` maps this-package root as PYTHONPATH.
+    # `imports = ["_patched"]` also exposes the patched-tree so
+    # `import scapy` resolves to the patched __init__.py.
+    imports = [
+        "_patched",
+        ".",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+# ---------------------------------------------------------------------------
+# Wheel — mirrors rules/scapy.mk: scapy-2.6.1.dev0-py3-none-any.whl
+# ---------------------------------------------------------------------------
+#
+# `strip_path_prefixes` teaches py_wheel that the runfiles-relative path
+# `_patched/scapy/{__init__.py,sendrecv.py,VERSION}` should be rewritten to
+# `scapy/{__init__.py,sendrecv.py,VERSION}` inside the .whl. Without this
+# the patched files land under a spurious `_patched/scapy/` directory.
+py_wheel(
+    name = "wheel",
+    distribution = "scapy",
+    version = VERSION,
+    strip_path_prefixes = [
+        "_patched/",
+    ],
+    author = "Philippe BIONDI",
+    author_email = "phil@secdev.org",
+    homepage = "https://scapy.net",
+    project_urls = {
+        "Homepage": "https://scapy.net",
+        "Download": "https://github.com/secdev/scapy/tarball/master",
+        "Documentation": "https://scapy.readthedocs.io",
+        "Source Code": "https://github.com/secdev/scapy",
+        "Changelog": "https://github.com/secdev/scapy/releases",
+    },
+    summary = "Scapy: interactive packet manipulation tool",
+    license = "GPL-2.0-only",
+    python_requires = ">=3.7, <4",
+    classifiers = [
+        "Development Status :: 5 - Production/Stable",
+        "Environment :: Console",
+        "Intended Audience :: Developers",
+        "Intended Audience :: Information Technology",
+        "Intended Audience :: Science/Research",
+        "Intended Audience :: System Administrators",
+        "Intended Audience :: Telecommunications Industry",
+        "License :: OSI Approved :: GNU General Public License v2 (GPLv2)",
+        "Programming Language :: Python :: 3",
+        "Programming Language :: Python :: 3 :: Only",
+        "Programming Language :: Python :: 3.7",
+        "Programming Language :: Python :: 3.8",
+        "Programming Language :: Python :: 3.9",
+        "Programming Language :: Python :: 3.10",
+        "Programming Language :: Python :: 3.11",
+        "Programming Language :: Python :: 3.12",
+        "Programming Language :: Python :: 3.13",
+        "Topic :: Security",
+        "Topic :: System :: Networking",
+        "Topic :: System :: Networking :: Monitoring",
+    ],
+    extra_requires = {
+        "cli": ["ipython"],
+        "all": ["ipython", "pyx", "cryptography>=2.0", "matplotlib"],
+        "doc": ["sphinx>=7.0.0", "sphinx_rtd_theme>=1.3.0", "tox>=3.0.0"],
+    },
+    entry_points = {
+        "console_scripts": [
+            "scapy = scapy.main:interact",
+        ],
+    },
+    # setup.py: data_files=[('share/man/man1', ['doc/scapy.1'])] — pip installs
+    # this at wheel install time to $sys.prefix/share/man/man1/scapy.1. py_wheel
+    # `data_files` puts the file into `scapy-<v>.data/data/share/man/man1/`
+    # inside the .whl, which pip unpacks the same way.
+    data_files = {
+        "doc/scapy.1": "data/share/man/man1/scapy.1",
+    },
+    # LICENSE ends up as dist-info/LICENSE via extra_distinfo_files.
+    extra_distinfo_files = {
+        "LICENSE": "LICENSE",
+    },
+    deps = [":sources"],
+    python_tag = "py3",
+    visibility = ["//visibility:public"],
+)
+
+# Console script that pip generates at install time (mirrors Make wheel's
+# scapy-2.6.1.dev0.data/scripts/scapy entry).
+write_file(
+    name = "scapy_console_script",
+    out = "scapy_script",
+    content = [
+        "#!/usr/bin/python3",
+        "# -*- coding: utf-8 -*-",
+        "import re",
+        "import sys",
+        "from scapy.main import interact",
+        "if __name__ == '__main__':",
+        "    sys.argv[0] = re.sub(r'(-script\\.pyw|\\.exe)?$', '', sys.argv[0])",
+        "    sys.exit(interact())",
+    ],
+)
+
+# Install tar layer — lays out the wheel's key entry-point at the paths
+# pip3 install would use on Debian system Python.
+tar(
+    name = "install",
+    srcs = [
+        ":scapy_console_script",
+    ],
+    mtree = [
+        "./usr/local/bin/scapy uid=0 gid=0 mode=0755 type=file content=$(location :scapy_console_script)",
+    ],
+    visibility = ["//visibility:public"],
+)

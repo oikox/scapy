@@ -16,3 +16,7 @@ coverage.xml
 __pycache__/
 doc/scapy/_build
 doc/scapy/api
+
+# Bazel migration artifacts
+!MODULE.bazel
+!BUILD.bazel
